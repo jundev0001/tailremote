@@ -768,6 +768,97 @@ void testMagnify() {
     CHECK(sink.events.size() == 1 && isCtrl(sink.events[0], true));
 }
 
+void testModifierHintSynthesis() {
+    RecordedSink sink;
+    Input input(RECT{0, 0, 1920, 1080}, &RecordedSink::callback, &sink);
+
+    auto sendKeyMods = [&](bool down, std::string_view code, uint8_t mods) {
+        auto buf = makeBinaryKey(down, code, mods);
+        input.receiveBinary(buf.data(), buf.size());
+    };
+    auto isScan = [](const INPUT& ev, WORD scan, bool up, bool ext = false) {
+        return ev.type == INPUT_KEYBOARD && ev.ki.wVk == 0 && ev.ki.wScan == scan &&
+               ev.ki.dwFlags == (KEYEVENTF_SCANCODE | (ext ? KEYEVENTF_EXTENDEDKEY : 0u) | (up ? KEYEVENTF_KEYUP : 0u));
+    };
+
+    // Missed Shift keydown (e.g. Korean double consonant Shift+Q -> ㅃ) synthesizes ShiftLeft and releases on keyup
+    sink.clear();
+    sendKeyMods(true, "KeyQ", 0x01u);
+    CHECK(sink.events.size() == 2);
+    CHECK(isScan(sink.events[0], 0x2A, false)); // ShiftLeft down
+    CHECK(isScan(sink.events[1], 0x10, false)); // KeyQ down
+    sink.clear();
+    sendKeyMods(false, "KeyQ", 0x00u);
+    CHECK(sink.events.size() == 2);
+    CHECK(isScan(sink.events[0], 0x10, true));  // KeyQ up
+    CHECK(isScan(sink.events[1], 0x2A, true));  // ShiftLeft up
+
+    // Missed Ctrl keydown (Ctrl+C) synthesizes ControlLeft and releases on keyup
+    sink.clear();
+    sendKeyMods(true, "KeyC", 0x02u);
+    CHECK(sink.events.size() == 2);
+    CHECK(isScan(sink.events[0], 0x1D, false)); // ControlLeft down
+    CHECK(isScan(sink.events[1], 0x2E, false)); // KeyC down
+    sink.clear();
+    sendKeyMods(false, "KeyC", 0x00u);
+    CHECK(sink.events.size() == 2);
+    CHECK(isScan(sink.events[0], 0x2E, true));  // KeyC up
+    CHECK(isScan(sink.events[1], 0x1D, true));  // ControlLeft up
+
+    // Physical ShiftRight held does not synthesize duplicate ShiftLeft
+    sink.clear();
+    sendKeyMods(true, "ShiftRight", 0x01u);
+    sendKeyMods(true, "KeyQ", 0x01u);
+    sendKeyMods(false, "KeyQ", 0x01u);
+    sendKeyMods(false, "ShiftRight", 0x00u);
+    CHECK(sink.events.size() == 4);
+    CHECK(isScan(sink.events[0], 0x36, false));
+    CHECK(isScan(sink.events[1], 0x10, false));
+    CHECK(isScan(sink.events[2], 0x10, true));
+    CHECK(isScan(sink.events[3], 0x36, true));
+
+    // Fast key rollover: Shift+KeyQ followed by unshifted KeyK releases synth ShiftLeft before KeyK down
+    sink.clear();
+    sendKeyMods(true, "KeyQ", 0x01u);
+    sendKeyMods(true, "KeyK", 0x00u);
+    sendKeyMods(false, "KeyQ", 0x00u);
+    sendKeyMods(false, "KeyK", 0x00u);
+    CHECK(sink.events.size() == 6);
+    CHECK(isScan(sink.events[0], 0x2A, false)); // ShiftLeft down
+    CHECK(isScan(sink.events[1], 0x10, false)); // KeyQ down
+    CHECK(isScan(sink.events[2], 0x2A, true));  // ShiftLeft up
+    CHECK(isScan(sink.events[3], 0x25, false)); // KeyK down
+    CHECK(isScan(sink.events[4], 0x10, true));  // KeyQ up
+    CHECK(isScan(sink.events[5], 0x25, true));  // KeyK up
+
+    // AltGr guard: holding AltRight with Ctrl+Alt hint must not synthesize ControlLeft
+    sink.clear();
+    sendKeyMods(true, "AltRight", 0x06u);
+    sendKeyMods(true, "Digit2", 0x06u);
+    sendKeyMods(false, "Digit2", 0x06u);
+    sendKeyMods(false, "AltRight", 0x00u);
+    CHECK(sink.events.size() == 4);
+    CHECK(isScan(sink.events[0], 0x38, false, true));
+    CHECK(isScan(sink.events[1], 0x03, false));
+    CHECK(isScan(sink.events[2], 0x03, true));
+    CHECK(isScan(sink.events[3], 0x38, true, true));
+
+    // release() clears any active synthesized modifiers cleanly
+    sink.clear();
+    sendKeyMods(true, "KeyQ", 0x03u); // Shift + Ctrl
+    CHECK(sink.events.size() == 3);
+    sink.clear();
+    input.release();
+    CHECK(sink.events.size() == 3);
+    bool sawQ = false, sawShift = false, sawCtrl = false;
+    for (const auto& ev : sink.events) {
+        if (isScan(ev, 0x10, true)) sawQ = true;
+        else if (isScan(ev, 0x2A, true)) sawShift = true;
+        else if (isScan(ev, 0x1D, true)) sawCtrl = true;
+    }
+    CHECK(sawQ && sawShift && sawCtrl);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -778,6 +869,7 @@ int main(int argc, char** argv) {
     testFractionalWheelAndClose();
     testBinaryText();
     testMagnify();
+    testModifierHintSynthesis();
     if (argc > 1 && std::strcmp(argv[1], "--live") == 0) {
         testLiveSendInput();
         std::printf("PASS test_input + --live (%d checks)\n", g_checks);

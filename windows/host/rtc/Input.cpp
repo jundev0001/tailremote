@@ -9,10 +9,50 @@
 namespace tv {
 namespace {
 constexpr uint8_t kControlLeftScan = 0x1Du;
+constexpr uint8_t kControlRightScan = 0x9Du;
+constexpr uint8_t kShiftLeftScan = 0x2Au;
+constexpr uint8_t kShiftRightScan = 0x36u;
+constexpr uint8_t kAltLeftScan = 0x38u;
+constexpr uint8_t kAltRightScan = 0xB8u;
+constexpr uint8_t kMetaLeftScan = 0xDBu;
+constexpr uint8_t kMetaRightScan = 0xDCu;
+constexpr uint8_t kModShiftBit = 0x01u;
+constexpr uint8_t kModCtrlBit = 0x02u;
+constexpr uint8_t kModAltBit = 0x04u;
+constexpr uint8_t kModMetaBit = 0x08u;
 constexpr uint8_t kPauseSlot = 0xFEu;
 constexpr uint8_t kHangulSlot = 0x7Fu;
 constexpr uint8_t kHanjaSlot = 0xFFu;
 constexpr double kMagnifyWheelScale = 600.0;
+
+uint8_t modifierBitForScan(uint8_t encoded) {
+    switch (encoded) {
+    case kShiftLeftScan:
+    case kShiftRightScan:
+        return kModShiftBit;
+    case kControlLeftScan:
+    case kControlRightScan:
+        return kModCtrlBit;
+    case kAltLeftScan:
+    case kAltRightScan:
+        return kModAltBit;
+    case kMetaLeftScan:
+    case kMetaRightScan:
+        return kModMetaBit;
+    default:
+        return 0u;
+    }
+}
+
+uint8_t synthScanForModBit(uint8_t bit) {
+    switch (bit) {
+    case kModShiftBit: return kShiftLeftScan;
+    case kModCtrlBit:  return kControlLeftScan;
+    case kModAltBit:   return kAltLeftScan;
+    case kModMetaBit:  return kMetaLeftScan;
+    default:           return 0u;
+    }
+}
 
 void syncDesktop(bool force = false) {
     thread_local auto lastSync = std::chrono::steady_clock::time_point{};
@@ -175,28 +215,106 @@ void Input::sendKey(uint8_t encoded, bool up) {
 bool Input::isKeyHeld(uint8_t encoded) const {
     return (keys_[encoded >> 6u] & (1ULL << (encoded & 63u))) != 0;
 }
+bool Input::isModifierFamilyHeld(uint8_t bit) const {
+    switch (bit) {
+    case kModShiftBit:
+        return isKeyHeld(kShiftLeftScan) || isKeyHeld(kShiftRightScan);
+    case kModCtrlBit:
+        return isKeyHeld(kControlLeftScan) || isKeyHeld(kControlRightScan) || magnifySynthCtrl_;
+    case kModAltBit:
+        return isKeyHeld(kAltLeftScan) || isKeyHeld(kAltRightScan);
+    case kModMetaBit:
+        return isKeyHeld(kMetaLeftScan) || isKeyHeld(kMetaRightScan);
+    default:
+        return false;
+    }
+}
+bool Input::hasNonModifierKeyHeld() const {
+    for (unsigned w = 0; w < 4; ++w) {
+        uint64_t bits = keys_[w];
+        for (unsigned b = 0; bits; ++b, bits >>= 1u) {
+            if ((bits & 1ULL) && modifierBitForScan(static_cast<uint8_t>(w * 64u + b)) == 0u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+void Input::releaseSynthMods(uint8_t mask) {
+    const uint8_t toRelease = synthMods_ & mask;
+    if (!toRelease) return;
+    static constexpr uint8_t kModBits[4] = {kModMetaBit, kModAltBit, kModCtrlBit, kModShiftBit};
+    for (uint8_t bit : kModBits) {
+        if (!(toRelease & bit)) continue;
+        synthMods_ &= static_cast<uint8_t>(~bit);
+        const uint8_t scan = synthScanForModBit(bit);
+        if (bit == kModCtrlBit && magnifySynthCtrl_) continue;
+        if (!isKeyHeld(scan)) {
+            sendKey(scan, true);
+        }
+    }
+}
 void Input::releaseMagnifyCtrl() {
     if (magnifySynthCtrl_) {
         magnifySynthCtrl_ = false;
-        if (!isKeyHeld(kControlLeftScan)) {
+        if (!isKeyHeld(kControlLeftScan) && !(synthMods_ & kModCtrlBit)) {
             sendKey(kControlLeftScan, true);
         }
     }
 }
-void Input::handleKey(std::string_view code, bool down) {
+void Input::handleKey(std::string_view code, bool down, uint8_t mods) {
     const uint8_t encoded = scanCode(code);
     if (!encoded) return;
     const uint64_t bit = 1ULL << (encoded & 63u);
     uint64_t& word = keys_[encoded >> 6u];
+    const uint8_t modBit = modifierBitForScan(encoded);
     if (down) {
         if (encoded == kControlLeftScan && magnifySynthCtrl_) {
             magnifySynthCtrl_ = false;
         }
+        if (modBit != 0u) {
+            if (synthMods_ & modBit) {
+                const uint8_t synthScan = synthScanForModBit(modBit);
+                synthMods_ &= static_cast<uint8_t>(~modBit);
+                if (encoded != synthScan && !isKeyHeld(synthScan)) {
+                    sendKey(synthScan, true);
+                }
+            }
+            if (encoded == kAltRightScan) {
+                releaseSynthMods(kModCtrlBit);
+            }
+        } else {
+            uint8_t desired = mods & 0x0Fu;
+            if (isKeyHeld(kAltRightScan)) {
+                desired &= static_cast<uint8_t>(~kModCtrlBit);
+            }
+            releaseSynthMods(static_cast<uint8_t>(~desired));
+            static constexpr uint8_t kModBits[4] = {kModShiftBit, kModCtrlBit, kModAltBit, kModMetaBit};
+            for (uint8_t m : kModBits) {
+                if ((desired & m) && !(synthMods_ & m) && !isModifierFamilyHeld(m)) {
+                    sendKey(synthScanForModBit(m), false);
+                    synthMods_ |= m;
+                }
+            }
+        }
         sendKey(encoded, false);
         word |= bit;
-    } else if (word & bit) {
-        word &= ~bit;
-        sendKey(encoded, true);
+    } else {
+        if (word & bit) {
+            word &= ~bit;
+            sendKey(encoded, true);
+        }
+        if (modBit == 0u && synthMods_ != 0u) {
+            uint8_t keep = mods & 0x0Fu;
+            if (isKeyHeld(kAltRightScan)) {
+                keep &= static_cast<uint8_t>(~kModCtrlBit);
+            }
+            if (!hasNonModifierKeyHeld()) {
+                releaseSynthMods(0x0Fu);
+            } else {
+                releaseSynthMods(static_cast<uint8_t>(~keep));
+            }
+        }
     }
 }
 void Input::handleWheel(double dxRaw, double dyRaw) {
@@ -224,7 +342,9 @@ void Input::handleMagnify(uint8_t phase, bool hasPos, double x, double y, double
     }
     magnifyActive_ = true;
     if (!magnifySynthCtrl_ && !isKeyHeld(kControlLeftScan)) {
-        sendKey(kControlLeftScan, false);
+        if (!(synthMods_ & kModCtrlBit)) {
+            sendKey(kControlLeftScan, false);
+        }
         magnifySynthCtrl_ = true;
     }
     if (std::isfinite(amount) && amount != 0.0) {
@@ -295,10 +415,11 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
     case 0x05:   // keydown: type(u8=5), mods(u8), repeat(u8), codeLen(u8), utf8(code)
     case 0x06: { // keyup:   type(u8=6), mods(u8), repeat(u8), codeLen(u8), utf8(code)
         if (len < 4) return;
+        const uint8_t mods = data[1];
         const uint8_t codeLen = data[3];
         if (codeLen == 0 || len != static_cast<size_t>(4u + codeLen)) return;
         std::string_view code(reinterpret_cast<const char*>(data + 4), codeLen);
-        handleKey(code, tag == 0x05);
+        handleKey(code, tag == 0x05, mods);
         break;
     }
     case 0x07: { // text: type(u8=7), byteLen(u16le), utf8(text)
@@ -348,6 +469,7 @@ void Input::releaseLocked() {
             if (bits & 1ULL) sendKey(static_cast<uint8_t>(w * 64u + b), true);
         }
     }
+    releaseSynthMods(0x0Fu);
     releaseMagnifyCtrl();
     for (unsigned btn = 0; btn < kMouseButtonCount; ++btn) {
         if (buttons_ & (1u << btn)) mouse(upFlags[btn], 0, 0, buttonData[btn]);

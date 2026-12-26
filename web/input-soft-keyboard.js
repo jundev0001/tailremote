@@ -148,9 +148,40 @@ function resolveAndroidFallbackCode(event) {
   return '';
 }
 
+const modifierFamilies = {
+  Shift: ['ShiftLeft', 'ShiftRight'],
+  Control: ['ControlLeft', 'ControlRight'],
+  Alt: ['AltLeft', 'AltRight'],
+  Meta: ['MetaLeft', 'MetaRight'],
+};
+
+const codeToModifierFamily = {
+  ShiftLeft: 'Shift',
+  ShiftRight: 'Shift',
+  ControlLeft: 'Control',
+  ControlRight: 'Control',
+  AltLeft: 'Alt',
+  AltRight: 'Alt',
+  MetaLeft: 'Meta',
+  MetaRight: 'Meta',
+};
+
+const degradedModifierKeyCodes = new Map([
+  [16, 'Shift'],
+  [17, 'Control'],
+  [18, 'Alt'],
+  [91, 'Meta'],
+  [92, 'Meta'],
+]);
+
 export function createKeyCodeResolver(held, { androidFallback = false } = {}) {
   const resolvedCodes = new Map();
-  const unresolvedShifts = new Map();
+  const unresolvedMods = {
+    Shift: new Map(),
+    Control: new Map(),
+    Alt: new Map(),
+    Meta: new Map(),
+  };
   const androidFallbackHeld = new Map();
 
   function androidFallbackKey(event) {
@@ -168,8 +199,23 @@ export function createKeyCodeResolver(held, { androidFallback = false } = {}) {
     return event.code && event.code !== 'Unidentified' ? event.code : '';
   }
 
-  function isUnresolvedShift(raw, event) {
-    return !raw && event.key === 'Shift';
+  function unresolvedModifierFamily(raw, event) {
+    if (raw) return '';
+    const key = event.key || '';
+    if (modifierFamilies[key]) return key;
+    if (!key || key === 'Process' || key === 'Unidentified') {
+      return degradedModifierKeyCodes.get(event.keyCode || 0) || '';
+    }
+    return '';
+  }
+
+  function modifierEventLocation(family, event) {
+    if (event.location === 1 || event.location === 2) return event.location;
+    if (family === 'Meta') {
+      if (event.keyCode === 91) return 1;
+      if (event.keyCode === 92) return 2;
+    }
+    return 0;
   }
 
   function resolveStaticCode(raw, event) {
@@ -190,94 +236,106 @@ export function createKeyCodeResolver(held, { androidFallback = false } = {}) {
     return true;
   }
 
-  function findShiftByLocation(loc) {
+  function findModByLocation(map, loc) {
     let found = '';
-    for (const [code, entryLoc] of unresolvedShifts) {
+    for (const [code, entryLoc] of map) {
       if (entryLoc === loc) found = code;
     }
     return found;
   }
 
-  function lastUnresolvedShift() {
+  function lastUnresolvedMod(map) {
     let found = '';
-    for (const code of unresolvedShifts.keys()) found = code;
+    for (const code of map.keys()) found = code;
     return found;
   }
 
-  function resolveUnresolvedShiftDown(event) {
-    const loc = event.location || 0;
-    if (event.repeat) {
-      if (loc === 2 && (unresolvedShifts.has('ShiftRight') || held.has('ShiftRight'))) return 'ShiftRight';
-      if (loc === 1 && (unresolvedShifts.has('ShiftLeft') || held.has('ShiftLeft'))) return 'ShiftLeft';
-      if (unresolvedShifts.size === 1) return lastUnresolvedShift();
-      const byLoc = findShiftByLocation(loc);
-      if (byLoc) return byLoc;
-      const hasL = held.has('ShiftLeft');
-      const hasR = held.has('ShiftRight');
-      if (hasL !== hasR) return hasR ? 'ShiftRight' : 'ShiftLeft';
-    }
-    if (loc === 2 || loc === 1) {
-      const code = loc === 2 ? 'ShiftRight' : 'ShiftLeft';
-      const migrated = migrateInferredShift(code, loc);
-      if (migrated) return migrated;
-      unresolvedShifts.set(code, loc);
-      return code;
-    }
-    const code = held.has('ShiftLeft') && !held.has('ShiftRight') ? 'ShiftRight' : 'ShiftLeft';
-    unresolvedShifts.set(code, loc);
-    return code;
-  }
-
-  function migrateInferredShift(code, newLoc) {
-    if ((code === 'ShiftLeft' || code === 'ShiftRight') && unresolvedShifts.get(code) === 0) {
-      const other = code === 'ShiftLeft' ? 'ShiftRight' : 'ShiftLeft';
+  function migrateInferredMod(code, newLoc) {
+    const family = codeToModifierFamily[code];
+    if (!family) return '';
+    const map = unresolvedMods[family];
+    if (map.get(code) === 0) {
+      const [left, right] = modifierFamilies[family];
+      const other = code === left ? right : left;
       if (!held.has(other)) {
-        unresolvedShifts.delete(code);
-        if (newLoc) unresolvedShifts.set(code, newLoc);
-        unresolvedShifts.set(other, 0);
+        map.delete(code);
+        if (newLoc) map.set(code, newLoc);
+        map.set(other, 0);
         return other;
       }
     }
     return '';
   }
 
-  function matchHeldShiftFallback(code) {
-    if ((code === 'ShiftLeft' || code === 'ShiftRight') && !held.has(code) && !unresolvedShifts.has(code)) {
-      const other = code === 'ShiftLeft' ? 'ShiftRight' : 'ShiftLeft';
-      if (unresolvedShifts.get(other) === 0 || held.has(other)) return other;
+  function matchHeldModFallback(code) {
+    const family = codeToModifierFamily[code];
+    if (!family) return '';
+    const map = unresolvedMods[family];
+    if (!held.has(code) && !map.has(code)) {
+      const [left, right] = modifierFamilies[family];
+      const other = code === left ? right : left;
+      if (map.get(other) === 0 || held.has(other)) return other;
     }
     return '';
   }
 
-  function resolveUnresolvedShiftUp(event) {
-    const loc = event.location || 0;
+  function resolveUnresolvedModDown(family, event) {
+    const [left, right] = modifierFamilies[family];
+    const map = unresolvedMods[family];
+    const loc = modifierEventLocation(family, event);
+    if (event.repeat) {
+      if (loc === 2 && (map.has(right) || held.has(right))) return right;
+      if (loc === 1 && (map.has(left) || held.has(left))) return left;
+      if (map.size === 1) return lastUnresolvedMod(map);
+      const byLoc = findModByLocation(map, loc);
+      if (byLoc) return byLoc;
+      const hasL = held.has(left);
+      const hasR = held.has(right);
+      if (hasL !== hasR) return hasR ? right : left;
+    }
+    if (loc === 2 || loc === 1) {
+      const code = loc === 2 ? right : left;
+      const migrated = migrateInferredMod(code, loc);
+      if (migrated) return migrated;
+      map.set(code, loc);
+      return code;
+    }
+    const code = held.has(left) && !held.has(right) ? right : left;
+    map.set(code, loc);
+    return code;
+  }
+
+  function resolveUnresolvedModUp(family, event) {
+    const [left, right] = modifierFamilies[family];
+    const map = unresolvedMods[family];
+    const loc = modifierEventLocation(family, event);
     if (loc === 2) {
-      if (unresolvedShifts.delete('ShiftRight') || held.has('ShiftRight')) return 'ShiftRight';
-      if (unresolvedShifts.get('ShiftLeft') === 0 || held.has('ShiftLeft')) {
-        unresolvedShifts.delete('ShiftLeft');
-        return 'ShiftLeft';
+      if (map.delete(right) || held.has(right)) return right;
+      if (map.get(left) === 0 || held.has(left)) {
+        map.delete(left);
+        return left;
       }
-      return 'ShiftRight';
+      return right;
     }
     if (loc === 1) {
-      if (unresolvedShifts.delete('ShiftLeft') || held.has('ShiftLeft')) return 'ShiftLeft';
-      if (unresolvedShifts.get('ShiftRight') === 0 || held.has('ShiftRight')) {
-        unresolvedShifts.delete('ShiftRight');
-        return 'ShiftRight';
+      if (map.delete(left) || held.has(left)) return left;
+      if (map.get(right) === 0 || held.has(right)) {
+        map.delete(right);
+        return right;
       }
-      return 'ShiftLeft';
+      return left;
     }
-    const code = findShiftByLocation(loc) || lastUnresolvedShift() ||
-      (held.has('ShiftRight') && !held.has('ShiftLeft') ? 'ShiftRight' : 'ShiftLeft');
-    unresolvedShifts.delete(code);
-    const other = code === 'ShiftLeft' ? 'ShiftRight' : 'ShiftLeft';
-    if (held.has(other)) unresolvedShifts.set(other, 0);
+    const code = findModByLocation(map, loc) || lastUnresolvedMod(map) ||
+      (held.has(right) && !held.has(left) ? right : left);
+    map.delete(code);
+    const other = code === left ? right : left;
+    if (held.has(other)) map.set(other, 0);
     return code;
   }
 
   function hasResolvedKey(event) {
     const raw = rawKeyCode(event);
-    if (isUnresolvedShift(raw, event)) return true;
+    if (unresolvedModifierFamily(raw, event)) return true;
     if (resolveStaticCode(raw, event)) return true;
     if (androidFallback && !raw && event.type === 'keyup' && androidFallbackHeld.has(androidFallbackKey(event))) {
       return true;
@@ -289,8 +347,16 @@ export function createKeyCodeResolver(held, { androidFallback = false } = {}) {
   function resolveEvent(event, onStaleRelease) {
     const down = event.type === 'keydown';
     const raw = rawKeyCode(event);
-    if (isUnresolvedShift(raw, event)) {
-      return down ? resolveUnresolvedShiftDown(event) : resolveUnresolvedShiftUp(event);
+    const modFamily = unresolvedModifierFamily(raw, event);
+    if (modFamily) {
+      if (!down && modFamily === 'Alt') {
+        const entry = resolvedCodes.get(raw);
+        if (matchesResolvedEntry(raw, event, entry)) {
+          resolvedCodes.delete(raw);
+          return entry.code;
+        }
+      }
+      return down ? resolveUnresolvedModDown(modFamily, event) : resolveUnresolvedModUp(modFamily, event);
     }
     if (down) {
       const entry = resolvedCodes.get(raw);
@@ -302,10 +368,10 @@ export function createKeyCodeResolver(held, { androidFallback = false } = {}) {
         if (fbKey) androidFallbackHeld.set(fbKey, code);
       }
       if (event.repeat) {
-        const fallback = matchHeldShiftFallback(code);
+        const fallback = matchHeldModFallback(code);
         if (fallback) return fallback;
       } else {
-        const migrated = migrateInferredShift(code, 0);
+        const migrated = migrateInferredMod(code, 0);
         if (migrated) return migrated;
       }
       if (prev && prev !== code) {
@@ -336,19 +402,20 @@ export function createKeyCodeResolver(held, { androidFallback = false } = {}) {
       }
     }
     if (code) {
-      const fallback = matchHeldShiftFallback(code);
+      const family = codeToModifierFamily[code];
+      const fallback = matchHeldModFallback(code);
       if (fallback) {
-        unresolvedShifts.delete(fallback);
+        unresolvedMods[family].delete(fallback);
         return fallback;
       }
-      unresolvedShifts.delete(code);
+      if (family) unresolvedMods[family].delete(code);
     }
     return code;
   }
 
   function clear() {
     resolvedCodes.clear();
-    unresolvedShifts.clear();
+    for (const map of Object.values(unresolvedMods)) map.clear();
     androidFallbackHeld.clear();
   }
 
